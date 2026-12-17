@@ -47,7 +47,7 @@ class AutoregressiveDecoder:
     ) -> GenerationResult:
         
         if input_ids.ndim != 2 or input_ids.shape[0] != 1 or input_ids.shape[1] == 0:
-            raise ValueError("v0.1 supports unpadded input_ids with shape [1, seq_len>=1]")
+            raise ValueError("Supports unpadded input_ids with shape [1, seq_len>=1]")
         if input_ids.dtype not in (torch.int32, torch.int64):
             raise TypeError("input_ids must contain integer token IDs")
 
@@ -76,7 +76,7 @@ class AutoregressiveDecoder:
                 model_input = sequences[:, -1:]
                 assert cache_state.cached_length == sequences.shape[1] - 1
             else:
-                # Prefill the entire prompt; or recompute the full prefix without KV cache.
+                # Prefill the entire prompt or recompute the full prefix without KV cache.
                 model_input = sequences
 
             model_kwargs: dict = {

@@ -1,6 +1,6 @@
 import pytest
 
-from speclab.cache.manager import CacheState
+from speculative_decoding.cache.manager import CacheState
 
 
 def test_cache_state_tracks_processed_not_sampled_tokens() -> None:

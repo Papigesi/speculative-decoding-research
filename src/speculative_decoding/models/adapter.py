@@ -24,7 +24,7 @@ class HFModelAdapter:
         device: str = "auto",
         dtype: str = "auto",
     ) -> "HFModelAdapter":
-        # Lazy import makes unit tests for our sampling/decoding engine offline.
+        # Lazy import makes unit tests for sampling/decoding engine offline.
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         selected_device = torch.device(
@@ -54,7 +54,7 @@ class HFModelAdapter:
 
     def encode(self, prompt: str) -> Tensor:
         if not prompt:
-            raise ValueError("prompt can not be empty!")
+            raise ValueError("Prompt can not be empty!")
         
         tokenized = self.tokenizer(prompt, return_tensors="pt")
         return tokenized["input_ids"].to(self.device)

@@ -5,12 +5,20 @@ Comparing greedy speculative decoding with baseline.
 from __future__ import annotations
 
 import argparse
+import sys
+from pathlib import Path
 
 import torch
 
-from speclab.decoding.autoregressive import AutoregressiveDecoder, GenerationConfig
-from speclab.decoding.speculative import SpeculativeGreedyConfig, SpeculativeGreedyDecoder
-from speclab.models.adapter import HFModelAdapter
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from speculative_decoding.decoding.autoregressive import AutoregressiveDecoder, GenerationConfig
+from speculative_decoding.decoding.speculative import (
+    SpeculativeGreedyConfig,
+    SpeculativeGreedyDecoder,
+)
+from speculative_decoding.models.adapter import HFModelAdapter
 
 
 def main() -> None:
@@ -52,7 +60,7 @@ def main() -> None:
     print("\n--- Generated completion (greedy) ---")
     print(target.decode(speculative.new_token_ids))
     print("\n--- v0.2a statistics ---")
-    print(f"Correctness:               PASS (same token IDs as baseline)")
+    print("Correctness:               PASS (same token IDs as baseline)")
     print(f"Speculative rounds:        {speculative.rounds}")
     print(f"Draft token proposals:     {speculative.drafted_tokens}")
     print(f"Accepted draft tokens:     {speculative.accepted_draft_tokens}")

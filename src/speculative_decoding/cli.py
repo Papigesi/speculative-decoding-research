@@ -6,9 +6,9 @@ import argparse
 
 import torch
 
-from speclab.decoding.autoregressive import AutoregressiveDecoder, GenerationConfig
-from speclab.decoding.sampling import SamplingConfig
-from speclab.models.adapter import HFModelAdapter
+from speculative_decoding.decoding.autoregressive import AutoregressiveDecoder, GenerationConfig
+from speculative_decoding.decoding.sampling import SamplingConfig
+from speculative_decoding.models.adapter import HFModelAdapter
 
 
 def build_parser() -> argparse.ArgumentParser:

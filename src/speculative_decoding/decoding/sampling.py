@@ -15,14 +15,10 @@ class SamplingConfig:
     top_p: float = 1.0
 
     def __post_init__(self) -> None:
-        if self.temperature == 0.0:
-            self.temperature = 1.0
-            print("Temperature value cannot be 0.0, that's why value converted to 1.0")
-        
         if self.mode not in ("greedy", "sample"):
             raise ValueError("mode must be 'greedy' or 'sample'")
-        if not (self.temperature < float("inf")):
-            raise ValueError("temperature must be finite")
+        if not (0 < self.temperature < float("inf")):
+            raise ValueError("temperature must be positive and finite")
         if self.top_k is not None and self.top_k < 1:
             raise ValueError("top_k must be integer with greater than 0 or None")
         if not (0 < self.top_p <= 1):

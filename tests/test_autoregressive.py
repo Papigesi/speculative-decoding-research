@@ -1,8 +1,8 @@
 import pytest
 import torch
 
-from speclab.decoding.autoregressive import AutoregressiveDecoder, GenerationConfig
-from speclab.decoding.sampling import SamplingConfig
+from speculative_decoding.decoding.autoregressive import AutoregressiveDecoder, GenerationConfig
+from speculative_decoding.decoding.sampling import SamplingConfig
 
 
 def test_cache_and_no_cache_match(toy_model) -> None:

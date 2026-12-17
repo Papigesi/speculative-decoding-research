@@ -1,22 +1,22 @@
-"""
-Correctness-first greedy speculative decoding, no KV cache.
-
-One prompt (batch=1), same vocabulary/token IDs for draft and target.
-I deliberately use full-prefix forward passes so any mismatch with the
-autoregressive greedy baseline can be investigated without cache state.
-"""
+"""Greedy and exact speculative decoding for one unpadded prompt."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Collection
 
 import torch
 from torch import Tensor, nn
 
+from speculative_decoding.cache.manager import CacheState
+from speculative_decoding.decoding.sampling import SamplingConfig
 from speculative_decoding.metrics.collector import InferenceMetrics, MetricsCollector
-from speculative_decoding.decoding.sampling import SamplingConfig, logits_to_probs
-from speculative_decoding.speculative.acceptance import accept_greedy, accept_sampling
+from speculative_decoding.speculative.acceptance import (
+    GreedyAcceptanceResult,
+    SamplingAcceptanceResult,
+    accept_greedy,
+    accept_sampling,
+)
 from speculative_decoding.speculative.draft import DraftGenerator
 from speculative_decoding.speculative.verifier import TargetVerifier
 
@@ -25,6 +25,7 @@ from speculative_decoding.speculative.verifier import TargetVerifier
 class SpeculativeGreedyConfig:
     max_new_tokens: int = 64
     draft_k: int = 4
+    use_cache: bool = False
 
     def __post_init__(self) -> None:
         if self.max_new_tokens < 1:
@@ -60,6 +61,15 @@ class SpeculativeSamplingConfig:
     sampling: SamplingConfig = field(
         default_factory=lambda: SamplingConfig(mode="sample")
     )
+    use_cache: bool = False
+
+    def __post_init__(self) -> None:
+        if self.max_new_tokens < 1:
+            raise ValueError("max_new_tokens must be >= 1")
+        if self.draft_k < 1:
+            raise ValueError("draft_k must be >= 1")
+        if self.sampling.mode != "sample":
+            raise ValueError("Speculative sampling requires SamplingConfig(mode='sample')")
 
 
 @dataclass(frozen=True)
@@ -82,6 +92,21 @@ class SpeculativeSamplingResult:
                 if self.drafted_tokens else 0.0)
 
 
+def _commit_round(
+    sequences: Tensor,
+    decision: GreedyAcceptanceResult | SamplingAcceptanceResult,
+    draft_cache: CacheState | None,
+    target_cache: CacheState | None,
+) -> Tensor:
+    # Only the committed draft prefix can match the tokens already processed during the round.
+    # Correction and bonus tokens enter the cache on a later forward pass.
+    keep_length = sequences.shape[1] + decision.accepted_draft_tokens
+    for cache in (draft_cache, target_cache):
+        if cache is not None:
+            cache.crop(keep_length)
+    return torch.cat((sequences, decision.committed_token_ids), dim=1)
+
+
 class SpeculativeGreedyDecoder:
     def __init__(self, target_model: nn.Module, draft_model: nn.Module) -> None:
         self.target_model = target_model.eval()
@@ -98,7 +123,7 @@ class SpeculativeGreedyDecoder:
         eos_token_id: int | Collection[int] | None = None,
     ) -> SpeculativeGreedyResult:
         if input_ids.ndim != 2 or input_ids.shape[0] != 1 or input_ids.shape[1] == 0:
-            raise ValueError("v0.2a expects unpadded input_ids [1, seq_len>=1]")
+            raise ValueError("Speculative decoding expects unpadded input_ids [1, seq_len>=1]")
         if input_ids.dtype not in (torch.int32, torch.int64):
             raise TypeError("input_ids must contain integer token IDs")
 
@@ -122,6 +147,8 @@ class SpeculativeGreedyDecoder:
 
         sequences = input_ids.clone()
         prompt_len = input_ids.shape[1]
+        draft_cache = CacheState() if config.use_cache else None
+        target_cache = CacheState() if config.use_cache else None
         collector = MetricsCollector(target_device)
         collector.start()
         target_calls = draft_calls = rounds = drafted = accepted = rejected_rounds = bonus = 0
@@ -131,11 +158,11 @@ class SpeculativeGreedyDecoder:
             remaining = config.max_new_tokens - (sequences.shape[1] - prompt_len)
             k = min(config.draft_k, remaining)
 
-            proposal = self.draft.propose(sequences, num_tokens=k)
+            proposal = self.draft.propose(sequences, num_tokens=k, cache=draft_cache)
             draft_calls += proposal.forward_calls
             drafted += k
 
-            verification = self.verifier.verify(sequences, proposal.token_ids)
+            verification = self.verifier.verify(sequences, proposal.token_ids, cache=target_cache)
             target_calls += 1
             rounds += 1
 
@@ -146,7 +173,7 @@ class SpeculativeGreedyDecoder:
             accepted += decision.accepted_draft_tokens
             rejected_rounds += int(decision.rejected)
             bonus += int(decision.used_bonus_token)
-            sequences = torch.cat((sequences, decision.committed_token_ids), dim=1)
+            sequences = _commit_round(sequences, decision, draft_cache, target_cache)
 
             if decision.stop_reason is not None:
                 stop_reason = decision.stop_reason
@@ -173,7 +200,7 @@ class SpeculativeGreedyDecoder:
 
 
 class SpeculativeSamplingDecoder:
-    """Exact speculative sampling for a single unpadded prompt, without KV cache."""
+    """Exact speculative sampling for a single unpadded prompt."""
 
     def __init__(self, target_model: nn.Module, draft_model: nn.Module) -> None:
         self.target_model = target_model.eval()
@@ -188,10 +215,10 @@ class SpeculativeSamplingDecoder:
         config: SpeculativeSamplingConfig,
         *,
         eos_token_id: int | Collection[int] | None = None,
-        generator: torch.Generator | None = None
+        generator: torch.Generator | None = None,
     ) -> SpeculativeSamplingResult:
         if input_ids.ndim != 2 or input_ids.shape[0] != 1 or input_ids.shape[1] == 0:
-            raise ValueError("v0.2b expects unpadded input_ids [1, seq_len>=1]")
+            raise ValueError("Speculative decoding expects unpadded input_ids [1, seq_len>=1]")
         if input_ids.dtype not in (torch.int32, torch.int64):
             raise TypeError("input_ids must contain integer token IDs")
 
@@ -214,6 +241,8 @@ class SpeculativeSamplingDecoder:
 
         sequences = input_ids.clone()
         prompt_len = input_ids.shape[1]
+        draft_cache = CacheState() if config.use_cache else None
+        target_cache = CacheState() if config.use_cache else None
         target_calls = draft_calls = rounds = drafted = accepted = rejected_rounds = bonus = 0
         collector = MetricsCollector(target_device)
         stop_reason = "length"
@@ -225,12 +254,13 @@ class SpeculativeSamplingDecoder:
 
             proposal = self.draft.propose_sampling(
                 sequences, num_tokens=k, sampling=config.sampling, generator=generator,
+                cache=draft_cache,
             )
             draft_calls += proposal.forward_calls
             drafted += k
 
-            verification = self.verifier.verify_sampling(
-                sequences, proposal.token_ids, sampling=config.sampling,
+            verification = self.verifier.verify_with_sampling(
+                sequences, proposal.token_ids, sampling=config.sampling, cache=target_cache,
             )
             target_calls += 1
             rounds += 1
@@ -246,7 +276,7 @@ class SpeculativeSamplingDecoder:
             accepted += decision.accepted_draft_tokens
             rejected_rounds += int(decision.rejected)
             bonus += int(decision.used_bonus_token)
-            sequences = torch.cat((sequences, decision.committed_token_ids), dim=1)
+            sequences = _commit_round(sequences, decision, draft_cache, target_cache)
             if decision.stop_reason is not None:
                 stop_reason = decision.stop_reason
                 break

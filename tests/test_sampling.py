@@ -1,7 +1,11 @@
 import pytest
 import torch
 
-from speclab.decoding.sampling import SamplingConfig, logits_to_probs, select_next_token
+from speculative_decoding.decoding.sampling import (
+    SamplingConfig,
+    logits_to_probs,
+    select_next_token,
+)
 
 
 def test_greedy_uses_argmax() -> None:

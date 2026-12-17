@@ -1,5 +1,5 @@
 """
-Check all draft tokens in a single full-prefix target forward pass.
+Check all draft tokens in a single target forward pass.
 
 For a prefix of length L and k draft tokens, the target's logits at positions
 L-1 ... L+k-2 predict the draft tokens and position L+k-1 predicts a bonus token.
@@ -13,7 +13,9 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor, nn
 
+from speculative_decoding.cache.manager import CacheState
 from speculative_decoding.decoding.sampling import SamplingConfig, logits_to_probs
+
 
 @dataclass(frozen=True)
 class GreedyVerification:
@@ -31,7 +33,9 @@ class TargetVerifier:
         self.model = model
         self.model.eval()
 
-    def _aligned_logits(self, prefix_ids: Tensor, draft_token_ids: Tensor) -> Tensor:
+    def _aligned_logits(
+        self, prefix_ids: Tensor, draft_token_ids: Tensor, cache: CacheState | None = None,
+    ) -> Tensor:
         if prefix_ids.ndim != 2 or prefix_ids.shape[0] != 1 or prefix_ids.shape[1] < 1:
             raise ValueError("prefix_ids must have shape [1, nonempty_length]")
         if (draft_token_ids.ndim != 2 or draft_token_ids.shape[0] != 1
@@ -44,24 +48,34 @@ class TargetVerifier:
         if prefix_ids.device != draft_token_ids.device:
             raise ValueError("prefix and draft tokens must be on the same device")
 
-        prefix_len = prefix_ids.shape[1]
         k = draft_token_ids.shape[1]
-        full_input = torch.cat((prefix_ids, draft_token_ids), dim=1)
-        outputs = self.model(
-            input_ids=full_input,
-            attention_mask=torch.ones_like(full_input, dtype=torch.long),
-            use_cache=False,
-            return_dict=True
-        )
+        pending = prefix_ids if cache is None else cache.pending_tokens(prefix_ids)
+        pending_length = pending.shape[1]
+        if pending_length == 0:
+            raise RuntimeError("Target verification requires a pending committed token")
+        model_input = torch.cat((pending, draft_token_ids), dim=1)
+        if cache is None:
+            outputs = self.model(
+                input_ids=model_input,
+                attention_mask=torch.ones_like(model_input, dtype=torch.long),
+                use_cache=False,
+                return_dict=True,
+            )
+            logits = outputs.logits
+        else:
+            logits = cache.forward(self.model, model_input)
 
-        relevant_logits = outputs.logits[:, prefix_len - 1 : prefix_len + k, :]
+        # The last committed token predicts proposal 1. The final proposal predicts the bonus.
+        relevant_logits = logits[:, pending_length - 1 : pending_length + k, :]
         if relevant_logits.shape[1] != k + 1:
             raise RuntimeError("Target returned insufficient logits for verification")
         return relevant_logits
 
     @torch.inference_mode()
-    def verify(self, prefix_ids: Tensor, draft_token_ids: Tensor) -> GreedyVerification:
-        logits = self._aligned_logits(prefix_ids, draft_token_ids)
+    def verify(
+        self, prefix_ids: Tensor, draft_token_ids: Tensor, *, cache: CacheState | None = None,
+    ) -> GreedyVerification:
+        logits = self._aligned_logits(prefix_ids, draft_token_ids, cache)
         choices = logits.argmax(dim=-1)
         k = draft_token_ids.shape[1]
 
@@ -72,12 +86,17 @@ class TargetVerifier:
 
     @torch.inference_mode()
     def verify_with_sampling(
-        self, prefix_ids: Tensor, draft_token_ids: Tensor, *, sampling: SamplingConfig
+        self,
+        prefix_ids: Tensor,
+        draft_token_ids: Tensor,
+        *,
+        sampling: SamplingConfig,
+        cache: CacheState | None = None,
     ) -> SamplingVerification:
         if sampling.mode != "sample":
-            raise ValueError("verify_sampling requires SamplingConfig(mode='sample')")
-        
-        logits = self._aligned_logits(prefix_ids, draft_token_ids)
+            raise ValueError("verify_with_sampling requires SamplingConfig(mode='sample')")
+
+        logits = self._aligned_logits(prefix_ids, draft_token_ids, cache)
         probs = logits_to_probs(logits, sampling)
 
         return SamplingVerification(target_probs=probs)

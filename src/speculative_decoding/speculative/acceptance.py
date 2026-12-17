@@ -1,7 +1,4 @@
-"""
-Exact agreement rule for greedy speculative decoding.
-No probability ratios or residual distribution are used for now
-"""
+"""Greedy agreement and exact probabilistic acceptance rules."""
 
 from __future__ import annotations
 
@@ -87,100 +84,107 @@ def accept_greedy(
     return GreedyAcceptanceResult(
         committed_token_ids=committed,
         accepted_draft_tokens=accepted_committed,
-        rejected=rejected,
+        rejected=(rejected and committed.shape[1] > accepted),
         used_bonus_token=(not rejected and committed.shape[1] > accepted),
         stop_reason=reason,
     )
 
-    @torch.inference_mode()
-    def accept_with_sampling(
-        draft_token_ids: Tensor,
-        draft_probs: Tensor,
-        verification: SamplingVerification,
-        *,
-        remaining_tokens: int,
-        eos_token_ids: Collection[int] = (),
-        generator: torch.Generator | None = None
-    ) -> SamplingAcceptanceResult:
-        """Exact speculative sampling for batch = 1 using the same p/q policy"""
-        if draft_token.ids.ndim != 2 or draft_token_ids.shape[0] != 1:
-            raise ValueError("Expected tokens [1, k] and draft probs [1, k>=1]")
-        k = draft_token_ids.shape[1]
-        p = verification.target_probs
-        q = draft_probs
 
-        if k < 1 or q.ndim != 3 or p.ndim != 3 or q.shape[:2] != (1, k):
-            raise ValueError("Expected target probs [1, k + 1, vocab]")
-        if remaining_tokens < 1:
-            raise ValueError("remaining_tokens must be >= 1")
-        if any(t.device != draft_token_ids.device for t in (p, q)):
-            raise ValueError("All token tensors must be on the same device" )
-        if draft_token_ids.dtype not in (torch.int32, torch.int64):
-            raise TypeError("draft_token_ids must contain integer token IDs")
-        if not (torch.isinfinite(p).all() and torch.isinfinite(q).all() and (p >= 0).all() and (q >= 0).all()):
-            raise ValueError("Target and draft probabilities must be finite and nonnegative")
-        if not (torch.allclose(p.sum(dim=-1), torch.ones_like(p[..., 0]), atol=1e-5)
-            and torch.allclose(q.sum(dim=-1), torch.ones_like(q[..., 0]), atol=1e-5)):
-            raise ValueError("Probability distributions must sum to 1")
+@torch.inference_mode()
+def accept_sampling(
+    draft_token_ids: Tensor,
+    draft_probs: Tensor,
+    verification: SamplingVerification,
+    *,
+    remaining_tokens: int,
+    eos_token_ids: Collection[int] = (),
+    generator: torch.Generator | None = None
+) -> SamplingAcceptanceResult:
+    """Accept with min(1, p/q), then sample from the residual or the bonus distribution."""
+    if draft_token_ids.ndim != 2 or draft_token_ids.shape[0] != 1:
+        raise ValueError("Expected tokens [1, k] and draft probs [1, k>=1]")
+    k = draft_token_ids.shape[1]
+    p = verification.target_probs
+    q = draft_probs
 
-        eos = set(eos_token_ids)
-        comitted: list[Tensor] = []
-        accepted = 0
-        rejected = False
-        used_bonus = False
-        reason: Literal["eos", "length"] | None = None
+    if (k < 1 or q.ndim != 3 or q.shape[:2] != (1, k) or q.shape[-1] < 1
+            or p.shape != (1, k + 1, q.shape[-1])):
+        raise ValueError("Expected draft probs [1, k, vocab] and target probs [1, k + 1, vocab]")
+    if remaining_tokens < 1:
+        raise ValueError("remaining_tokens must be >= 1")
+    if any(t.device != draft_token_ids.device for t in (p, q)):
+        raise ValueError("All token tensors must be on the same device")
+    if draft_token_ids.dtype not in (torch.int32, torch.int64):
+        raise TypeError("draft_token_ids must contain integer token IDs")
+    if not (torch.isfinite(p).all() and torch.isfinite(q).all()
+            and (p >= 0).all() and (q >= 0).all()):
+        raise ValueError("Target and draft probabilities must be finite and nonnegative")
+    if not (torch.allclose(p.sum(dim=-1), torch.ones_like(p[..., 0]), atol=1e-5)
+        and torch.allclose(q.sum(dim=-1), torch.ones_like(q[..., 0]), atol=1e-5)):
+        raise ValueError("Probability distributions must sum to 1")
 
-        # Iterating only through the possible comitted prefix
-        for i in range(min(k, remaining_tokens)):
-            token = draft_token_ids[:, i : i + 1]
-            token_id = int(token.item())
-            p_i = p[0, i]
-            q_i = q[0, i]
-            q_y = float(q_i[token_id].item())
-            if q_y <= 0:
-                raise ValueError(f"A proposed token cannot have q_i(y_i) == 0, got {q_y} at position {i}")
+    eos = set(eos_token_ids)
+    committed: list[Tensor] = []
+    accepted = 0
+    rejected = False
+    used_bonus = False
+    reason: Literal["eos", "length"] | None = None
 
-            ratio = min(1.0, float(p_i[token_id].item()) / q_y)
-            if ratio == 1.0 or bool(torch.rand((), device=p.device, generator=generator) < ratio):
-                comitted.append(token)
-                accepted += 1
-                if token_id in eos:
-                    reason = "eos"
-                    break
-                if len(comitted) == remaining_tokens:
-                    reason = "length"
-                    break
-                continue
+    # Iterating only through the possible committed prefix
+    for i in range(min(k, remaining_tokens)):
+        token = draft_token_ids[:, i : i + 1]
+        token_id = int(token.item())
+        if not 0 <= token_id < q.shape[-1]:
+            raise ValueError("Proposed token is outside the vocabulary")
+        p_i = p[0, i]
+        q_i = q[0, i]
+        q_y = float(q_i[token_id].item())
+        if q_y <= 0:
+            raise ValueError(f"Draft probability must be positive at proposal position {i}")
 
-            rejected = True
-            # No fallback to sampling from p; that would change the distribution of the comitted prefix. Instead, we stop at the first mismatch and append the target's greedy choice.
-            residual = (p_i - q_i).clamp_min(0)
-            residual_mass = residual.sum()
-            if float(residual_mass.item()) <= 0:
-                raise ValueError(f"Rejection occurred but the residual mass is zero at position {i}")
-
-            replacement = torch.multinomial((residual / residual_mass).unsqueeze(0), num_samples=1, generator=generator)
-            comitted.append(replacement)
-            if int(replacement.item()) in eos:
+        ratio = min(1.0, float(p_i[token_id].item()) / q_y)
+        if ratio == 1.0 or bool(torch.rand((), device=p.device, generator=generator) < ratio):
+            committed.append(token)
+            accepted += 1
+            if token_id in eos:
                 reason = "eos"
-            elif len(comitted) == remaining_tokens:
+                break
+            if len(committed) == remaining_tokens:
                 reason = "length"
-            break
+                break
+            continue
 
-        if not rejected and reason is None:
-            # All k proposals accepted so p_(k + 1) is used as the bonus token.
-            bonus = torch.multinomial(p[:, k, :], num_samples=1, generator=generator)
-            comitted.append(bonus)
-            used_bonus = True
-            if int(bonus.item()) in eos:
-                reason = "eos"
-            elif len(comitted) == remaining_tokens:
-                reason = "length"
+        rejected = True
+        # Sample the positive residual to restore the target distribution.
+        residual = (p_i - q_i).clamp_min(0)
+        residual_mass = residual.sum()
+        if float(residual_mass.item()) <= 0:
+            raise ValueError(f"Rejection occurred but the residual mass is zero at position {i}")
 
-        return SamplingAcceptanceResult(
-            committed_token_ids=torch.cat(comitted, dim=1),
-            accepted_draft_tokens=accepted,
-            rejected=rejected,
-            used_bonus_token=used_bonus,
-            stop_reason=reason
+        replacement = torch.multinomial(
+            (residual / residual_mass).unsqueeze(0), num_samples=1, generator=generator,
         )
+        committed.append(replacement)
+        if int(replacement.item()) in eos:
+            reason = "eos"
+        elif len(committed) == remaining_tokens:
+            reason = "length"
+        break
+
+    if not rejected and reason is None:
+        # All k proposals accepted so p_(k + 1) is used as the bonus token.
+        bonus = torch.multinomial(p[:, k, :], num_samples=1, generator=generator)
+        committed.append(bonus)
+        used_bonus = True
+        if int(bonus.item()) in eos:
+            reason = "eos"
+        elif len(committed) == remaining_tokens:
+            reason = "length"
+
+    return SamplingAcceptanceResult(
+        committed_token_ids=torch.cat(committed, dim=1),
+        accepted_draft_tokens=accepted,
+        rejected=rejected,
+        used_bonus_token=used_bonus,
+        stop_reason=reason
+    )

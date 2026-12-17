@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor, nn
 
+from speculative_decoding.cache.manager import CacheState
 from speculative_decoding.decoding.sampling import SamplingConfig, logits_to_probs
 
 
@@ -17,7 +18,7 @@ class DraftProposal:
 @dataclass(frozen=True)
 class SamplingDraftProposal:
     token_ids: Tensor  # [1, k]
-    logprobs: Tensor  # [1, k, vocab] full q_i needed on rejection
+    draft_probs: Tensor  # [1, k, vocab] full q_i needed on rejection
     forward_calls: int
 
 
@@ -35,58 +36,59 @@ class DraftGenerator:
         if num_tokens < 1:
             raise ValueError("num_tokens field must be greater than 0")
 
+    def _next_logits(self, context: Tensor, cache: CacheState | None) -> Tensor:
+        if cache is not None:
+            return cache.forward(self.model, context)[:, -1, :]
+        outputs = self.model(
+            input_ids=context,
+            attention_mask=torch.ones_like(context, dtype=torch.long),
+            use_cache=False,
+            return_dict=True,
+        )
+        return outputs.logits[:, -1, :]
+
     @torch.inference_mode()
-    def propose(self, prefix_ids: Tensor, *, num_tokens: int) -> DraftProposal:
+    def propose(
+        self, prefix_ids: Tensor, *, num_tokens: int, cache: CacheState | None = None,
+    ) -> DraftProposal:
         self._validate(prefix_ids, num_tokens)
-        context = prefix_ids
+        context = prefix_ids if cache is None else cache.pending_tokens(prefix_ids)
         proposed: list[Tensor] = []
 
         for _ in range(num_tokens):
-            outputs = self.model(
-                input_ids=context,
-                attention_mask=torch.ones_like(context, dtype=torch.long),
-                use_cache=False,
-                return_dict=True,
-            )
-            next_token = outputs.logits[:, -1, :].argmax(dim=-1, keepdim=True)
-            proposed.append(next_token)
-            context = torch.cat((context, next_token), dim=1)
+            token = self._next_logits(context, cache).argmax(dim=-1, keepdim=True)
+            proposed.append(token)
+            context = torch.cat((context, token), dim=1) if cache is None else token
 
         return DraftProposal(token_ids=torch.cat(proposed, dim=1), forward_calls=num_tokens)
 
-        @torch.inference_mode()
-        def propose_with_sampling(
-            self, 
-            prefix_ids: Tensor, 
-            *, 
-            num_tokens: int,
-            sampling: SamplingConfig,
-            generator: torch.Generator | None = None
-            ) -> SamplingDraftProposal:
+    @torch.inference_mode()
+    def propose_sampling(
+        self,
+        prefix_ids: Tensor,
+        *,
+        num_tokens: int,
+        sampling: SamplingConfig,
+        generator: torch.Generator | None = None,
+        cache: CacheState | None = None,
+    ) -> SamplingDraftProposal:
+        self._validate(prefix_ids, num_tokens)
+        if sampling.mode != "sample":
+            raise ValueError("propose_sampling requires SamplingConfig(mode='sample')")
 
-            self._validate(prefix_ids, num_tokens)
-            if sampling.mode != "sample":
-                return ValueError("propose_with_sampling only supports SamplingConfig(mode='sample').")
+        context = prefix_ids if cache is None else cache.pending_tokens(prefix_ids)
+        tokens: list[Tensor] = []
+        distributions: list[Tensor] = []
 
-            context = prefix_ids
-            tokens: list[Tensor] = []
-            distributions: list[Tensor] = []
+        for _ in range(num_tokens):
+            probs = logits_to_probs(self._next_logits(context, cache), sampling)
+            token = torch.multinomial(probs, num_samples=1, generator=generator)
+            distributions.append(probs)
+            tokens.append(token)
+            context = torch.cat((context, token), dim=1) if cache is None else token
 
-            for _ in range(num_tokens):
-                outputs = self.model(
-                    input_ids=context,
-                    attention_mask=torch.ones_like(context, dtype=torch.long),
-                    use_cache=False,
-                    return_dict=True,
-                )
-                probs = logits_to_probs(outputs.logits[:, -1, :], sampling)
-                token = torch.multinomial(probs, num_samples=1, generator=generator)
-                distribution.append(probs.unsqueeze(1))
-                tokens.append(token)
-                context = torch.cat((context, token), dim=1)
-
-            return SamplingDraftProposal(
-                token_ids=torch.cat(tokens, dim=1),
-                logprobs=torch.cat(distributions, dim=1),
-                forward_calls=num_tokens
-            )
+        return SamplingDraftProposal(
+            token_ids=torch.cat(tokens, dim=1),
+            draft_probs=torch.stack(distributions, dim=1),
+            forward_calls=num_tokens,
+        )
